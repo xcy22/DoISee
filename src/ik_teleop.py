@@ -31,6 +31,35 @@ if TYPE_CHECKING:
 DEFAULT_ARM_WS_URL = "ws://192.168.1.110:8765"
 REAL_ARM_DEFAULT_JOINT_INDICES = (0, 1, 2, 3, 5, 6, 7)
 
+# RealSense camera frame:
+#   +X image right, +Y image down, +Z forward from camera.
+# Robot frame used by the IK target:
+# This matrix is the rotation form of Camera(x,y,z) -> Robot(-y, -z, x).
+ROBOT_FROM_CAMERA_ROTATION = np.array([
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, -1.0],
+    [1.0, 0.0, 0.0],
+], dtype=float)
+
+# Post rotation for aligning the hand frame to the robot tool frame.
+# This maps the observed target [[0,-1,0],[1,0,0],[0,0,1]] to
+# the desired tool target [[0,0,-1],[0,1,0],[1,0,0]].
+HAND_TO_TOOL_ROTATION = np.array([
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0],
+], dtype=float)
+
+
+DEFAULT_ARM_COLLINEAR_THRESHOLD = 0.15
+
+
+@dataclass
+class ArmAngleResult:
+    angle: float
+    collinear_score: float
+    forced_zero: bool
+
 
 def euler_zyx_to_rotation_matrix(euler_angles: Sequence[float]) -> np.ndarray:
     roll, pitch, yaw = np.array(euler_angles, dtype=float)
@@ -58,22 +87,42 @@ def euler_zyx_to_rotation_matrix(euler_angles: Sequence[float]) -> np.ndarray:
 
 def camera_point_to_robot_mm(point_m: Sequence[float], scale: float, offset_mm: Sequence[float]) -> np.ndarray:
     point = np.array(point_m, dtype=float)
-    mapped_m = np.array([point[2], -point[0], -point[1]], dtype=float)
+    mapped_m = ROBOT_FROM_CAMERA_ROTATION.dot(point)
     return mapped_m * float(scale) * 1000.0 + np.array(offset_mm, dtype=float)
 
 
-def build_target_transform(position_mm: Sequence[float], euler_angles: Sequence[float]) -> np.ndarray:
+def build_target_transform(position_mm: Sequence[float], rotation_matrix: np.ndarray) -> np.ndarray:
     T = np.eye(4)
-    T[0:3, 0:3] = euler_zyx_to_rotation_matrix(euler_angles)
+    T[0:3, 0:3] = np.array(rotation_matrix, dtype=float)
     T[0:3, 3] = np.array(position_mm, dtype=float)
     return T
+
+
+def hand_rotation_to_robot_tool(rotation_camera_hand: np.ndarray) -> np.ndarray:
+    return ROBOT_FROM_CAMERA_ROTATION.dot(rotation_camera_hand).dot(HAND_TO_TOOL_ROTATION)
+
+
+def rotation_matrix_to_euler_zyx(rotation_matrix: np.ndarray) -> np.ndarray:
+    r = np.array(rotation_matrix, dtype=float)
+    sy = np.sqrt(r[0, 0] * r[0, 0] + r[1, 0] * r[1, 0])
+    singular = sy < 1e-6
+    if not singular:
+        roll = np.arctan2(r[2, 1], r[2, 2])
+        pitch = np.arctan2(-r[2, 0], sy)
+        yaw = np.arctan2(r[1, 0], r[0, 0])
+    else:
+        roll = np.arctan2(-r[1, 2], r[1, 1])
+        pitch = np.arctan2(-r[2, 0], sy)
+        yaw = 0.0
+    return np.array([roll, pitch, yaw], dtype=float)
 
 
 def calculate_arm_angle_from_points(
     shoulder_mm: Sequence[float],
     elbow_mm: Sequence[float],
     wrist_mm: Sequence[float],
-) -> float:
+    collinear_threshold: float = DEFAULT_ARM_COLLINEAR_THRESHOLD,
+) -> ArmAngleResult:
     p_s = np.array(shoulder_mm, dtype=float)
     p_e = np.array(elbow_mm, dtype=float)
     p_w = np.array(wrist_mm, dtype=float)
@@ -97,11 +146,25 @@ def calculate_arm_angle_from_points(
 
     n_plane = np.cross(p_e - p_s, p_w - p_e)
     n_norm = np.linalg.norm(n_plane)
-    if n_norm < 1e-9:
-        raise ValueError("shoulder, elbow and wrist are nearly collinear")
+    upper_norm = np.linalg.norm(p_e - p_s)
+    forearm_norm = np.linalg.norm(p_w - p_e)
+    if upper_norm < 1e-9 or forearm_norm < 1e-9:
+        return ArmAngleResult(angle=0.0, collinear_score=0.0, forced_zero=True)
+    collinear_score = n_norm / (upper_norm * forearm_norm)
+    if collinear_score < collinear_threshold:
+        return ArmAngleResult(
+            angle=0.0,
+            collinear_score=float(collinear_score),
+            forced_zero=True,
+        )
     n_plane = n_plane / n_norm
 
-    return float(np.arctan2(np.dot(n_plane, v0), np.dot(n_plane, n0)))
+    angle = float(np.arctan2(np.dot(n_plane, v0), np.dot(n_plane, n0)))
+    return ArmAngleResult(
+        angle=angle,
+        collinear_score=float(collinear_score),
+        forced_zero=False,
+    )
 
 
 def parse_joint_indices(text: str) -> tuple[int, ...]:
@@ -122,21 +185,44 @@ def parse_offset_mm(values: Sequence[float] | None, default: Sequence[float]) ->
     return offset
 
 
+def optional_rotation_from_rpy_deg(values: Sequence[float] | None) -> np.ndarray | None:
+    if values is None:
+        return None
+    rpy_deg = np.array(values, dtype=float)
+    if rpy_deg.shape != (3,):
+        raise ValueError("RPY rotation must contain exactly 3 values")
+    return euler_zyx_to_rotation_matrix(np.deg2rad(rpy_deg))
+
+
 @dataclass
 class TeleopTarget:
     transform: np.ndarray
     arm_angle: float
     wrist_position_mm: np.ndarray
+    arm_collinear_score: float
+    arm_angle_forced_zero: bool
+    rotation_robot_tool: np.ndarray
+    euler_robot_tool: np.ndarray
 
 
 class PoseToIKAdapter:
-    def __init__(self, cfg: AppConfig, offset_mm: Sequence[float]):
+    def __init__(
+        self,
+        cfg: AppConfig,
+        offset_mm: Sequence[float],
+        arm_collinear_threshold: float,
+        hand_to_tool_rotation: np.ndarray,
+        fixed_target_rotation: np.ndarray | None = None,
+    ):
         self.cfg = cfg
         self.offset_mm = np.array(offset_mm, dtype=float)
+        self.arm_collinear_threshold = float(arm_collinear_threshold)
+        self.hand_to_tool_rotation = np.array(hand_to_tool_rotation, dtype=float)
+        self.fixed_target_rotation = None if fixed_target_rotation is None else np.array(fixed_target_rotation, dtype=float)
 
     def make_target(self, calculator: PoseCalculator) -> TeleopTarget | None:
-        position, euler_angles = calculator.calculate_arm_pose_6d()
-        if position is None or euler_angles is None:
+        rotation_camera_hand = calculator.calculate_hand_rotation_matrix()
+        if rotation_camera_hand is None:
             return None
 
         points = calculator.landmark_points_3d
@@ -148,14 +234,35 @@ class PoseToIKAdapter:
         shoulder_mm = camera_point_to_robot_mm(points["L-Shoulder"], scale, self.offset_mm)
         elbow_mm = camera_point_to_robot_mm(points["L-Elbow"], scale, self.offset_mm)
         wrist_mm = camera_point_to_robot_mm(points["L-Wrist"], scale, self.offset_mm)
-        arm_angle = calculate_arm_angle_from_points(shoulder_mm, elbow_mm, wrist_mm)
+        arm_angle_result = calculate_arm_angle_from_points(
+            shoulder_mm,
+            elbow_mm,
+            wrist_mm,
+            collinear_threshold=self.arm_collinear_threshold,
+        )
 
-        # PoseCalculator returns a wrist-relative robot-space position in meters.
-        wrist_position_mm = np.array(position, dtype=float) * 1000.0 + self.offset_mm
+        wrist_relative_camera_m = (points["L-Wrist"] - points["L-Shoulder"]) * scale
+        wrist_position_mm = (
+            ROBOT_FROM_CAMERA_ROTATION.dot(wrist_relative_camera_m) * 1000.0
+            + self.offset_mm
+        )
+        if self.fixed_target_rotation is None:
+            rotation_robot_tool = (
+                ROBOT_FROM_CAMERA_ROTATION
+                .dot(rotation_camera_hand)
+                .dot(self.hand_to_tool_rotation)
+            )
+        else:
+            rotation_robot_tool = self.fixed_target_rotation
+        euler_robot_tool = rotation_matrix_to_euler_zyx(rotation_robot_tool)
         return TeleopTarget(
-            transform=build_target_transform(wrist_position_mm, euler_angles),
-            arm_angle=arm_angle,
+            transform=build_target_transform(wrist_position_mm, rotation_robot_tool),
+            arm_angle=arm_angle_result.angle,
             wrist_position_mm=wrist_position_mm,
+            arm_collinear_score=arm_angle_result.collinear_score,
+            arm_angle_forced_zero=arm_angle_result.forced_zero,
+            rotation_robot_tool=rotation_robot_tool,
+            euler_robot_tool=euler_robot_tool,
         )
 
 
@@ -223,7 +330,7 @@ def maybe_start_simulator(args) -> subprocess.Popen | None:
         "--port",
         str(args.sim_port),
         "--unit",
-        "rad",
+        "deg",
         "--no-loop",
     ]
     if args.clear_sim_path_on_receive:
@@ -252,7 +359,13 @@ async def run_teleop(args) -> None:
         tracker.close()
         raise
     ik_solver = SevenDOFArmIK()
-    adapter = PoseToIKAdapter(cfg, parse_offset_mm(args.target_offset_mm, ik_solver.get_shoulder_center()))
+    adapter = PoseToIKAdapter(
+        cfg,
+        parse_offset_mm(args.target_offset_mm, ik_solver.get_shoulder_center()),
+        args.arm_collinear_threshold,
+        optional_rotation_from_rpy_deg(args.hand_to_tool_rpy_deg) or HAND_TO_TOOL_ROTATION,
+        optional_rotation_from_rpy_deg(args.fixed_target_rpy_deg),
+    )
 
     simulator_process = maybe_start_simulator(args)
     if simulator_process is not None:
@@ -283,6 +396,13 @@ async def run_teleop(args) -> None:
     latest_pose_results = None
     last_send_time = 0.0
     last_status_time = 0.0
+    latest_target_position_mm = None
+    latest_arm_angle = None
+    latest_arm_collinear_score = None
+    latest_arm_angle_forced_zero = False
+    latest_target_euler_deg = None
+    latest_target_rotation = None
+    latest_ik_status = "waiting for pose"
 
     try:
         while True:
@@ -307,6 +427,23 @@ async def run_teleop(args) -> None:
                         try:
                             target = adapter.make_target(calculator)
                             if target is not None:
+                                latest_target_position_mm = target.wrist_position_mm.copy()
+                                latest_arm_angle = target.arm_angle
+                                latest_arm_collinear_score = target.arm_collinear_score
+                                latest_arm_angle_forced_zero = target.arm_angle_forced_zero
+                                latest_target_euler_deg = np.rad2deg(target.euler_robot_tool)
+                                latest_target_rotation = target.rotation_robot_tool.copy()
+                                if now - last_status_time >= args.status_interval:
+                                    p = np.round(latest_target_position_mm, 2)
+                                    euler_deg = np.round(latest_target_euler_deg, 2)
+                                    print(
+                                        f"Target p_mm={p.tolist()} | arm_angle={latest_arm_angle:.3f} "
+                                        f"| arm_line_score={latest_arm_collinear_score:.3f} "
+                                        f"| forced_zero={latest_arm_angle_forced_zero} "
+                                        f"| rpy_deg={euler_deg.tolist()}"
+                                    )
+                                    print("Target R_robot_tool:")
+                                    print(np.array2string(np.round(latest_target_rotation, 3), separator=", "))
                                 joints_rad = ik_solver.solve_ik(target.transform, target.arm_angle)
                                 if args.mode in ("sim", "both"):
                                     await sim_sink.send(joints_rad)
@@ -317,9 +454,15 @@ async def run_teleop(args) -> None:
                                 if now - last_status_time >= args.status_interval:
                                     q_deg = np.round(np.rad2deg(joints_rad), 2)
                                     p = np.round(target.wrist_position_mm, 2)
-                                    print(f"IK ok | p_mm={p.tolist()} | arm_angle={target.arm_angle:.3f} | q_deg={q_deg.tolist()}")
+                                    print(
+                                        f"IK ok | p_mm={p.tolist()} | arm_angle={target.arm_angle:.3f} "
+                                        f"| arm_line_score={target.arm_collinear_score:.3f} "
+                                        f"| forced_zero={target.arm_angle_forced_zero} | q_deg={q_deg.tolist()}"
+                                    )
                                     last_status_time = now
+                                latest_ik_status = "IK ok"
                         except Exception as exc:
+                            latest_ik_status = f"IK skipped: {exc}"
                             if now - last_status_time >= args.status_interval:
                                 print(f"IK/control skipped: {exc}")
                                 last_status_time = now
@@ -331,6 +474,42 @@ async def run_teleop(args) -> None:
                 calculator.landmark_points_3d,
                 last_known_fps,
             )
+            overlay_lines = [f"IK: {latest_ik_status}"]
+            if latest_target_position_mm is not None:
+                p = latest_target_position_mm
+                overlay_lines.append(f"Target XYZ mm: {p[0]:.1f}, {p[1]:.1f}, {p[2]:.1f}")
+            if latest_arm_angle is not None:
+                overlay_lines.append(f"Arm angle rad: {latest_arm_angle:.3f}")
+            if latest_arm_collinear_score is not None:
+                overlay_lines.append(
+                    f"Arm line score: {latest_arm_collinear_score:.3f} "
+                    f"< {args.arm_collinear_threshold:.3f} zero={latest_arm_angle_forced_zero}"
+                )
+            if latest_target_euler_deg is not None:
+                rpy = latest_target_euler_deg
+                overlay_lines.append(f"Target RPY deg: {rpy[0]:.1f}, {rpy[1]:.1f}, {rpy[2]:.1f}")
+            for line_index, text in enumerate(overlay_lines):
+                y = 28 + line_index * 28
+                cv2.putText(
+                    dashboard,
+                    text,
+                    (12, y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75,
+                    (0, 0, 0),
+                    4,
+                    cv2.LINE_AA,
+                )
+                cv2.putText(
+                    dashboard,
+                    text,
+                    (12, y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.75,
+                    (80, 255, 80),
+                    2,
+                    cv2.LINE_AA,
+                )
             cv2.imshow("IK Teleoperation Dashboard", dashboard)
 
             key = cv2.waitKey(1)
@@ -357,6 +536,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-offset-mm", type=float, nargs=3)
     parser.add_argument("--command-interval", type=float, default=0.10)
     parser.add_argument("--status-interval", type=float, default=1.0)
+    parser.add_argument("--arm-collinear-threshold", type=float, default=DEFAULT_ARM_COLLINEAR_THRESHOLD)
+    parser.add_argument("--hand-to-tool-rpy-deg", type=float, nargs=3)
+    parser.add_argument("--fixed-target-rpy-deg", type=float, nargs=3)
 
     parser.add_argument("--arm-ws-url", default=DEFAULT_ARM_WS_URL)
     parser.add_argument("--request-timeout", type=float, default=10.0)

@@ -20,7 +20,8 @@ class AppConfig:
         'radio': 60
     }
     # 将人手臂的运动映射到机械臂工作空间的缩放比例
-    POSE_SCALING_FACTOR = 1.0
+    # todo；根据实际测试调整这个值，过大可能导致机械臂运动过快，过小可能无法充分利用机械臂的工作空间。
+    POSE_SCALING_FACTOR = 1.3
 
     # --- 关节点定义 ---
     LEFT_SHOULDER, LEFT_ELBOW, LEFT_WRIST = 11, 13, 15
