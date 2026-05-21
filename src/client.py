@@ -199,6 +199,9 @@ class ArmWebSocketClient:
             },
         )
 
+    async def stop_motion(self) -> dict[str, Any]:
+        return await self._request("stop_motion", {})
+
     async def wait_state(self, timeout: float | None = None) -> dict[str, Any]:
         """等待并返回最近一帧状态推送。"""
         if self.last_state is not None:

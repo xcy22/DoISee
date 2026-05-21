@@ -199,6 +199,9 @@ class ArmWebSocketClient:
             },
         )
 
+    async def stop_motion(self) -> dict[str, Any]:
+        return await self._request("stop_motion", {})
+
     async def gripper_move(self, target_angle: float) -> dict[str, Any]:
         """发送夹爪舵机目标角度命令。"""
         return await self._request(

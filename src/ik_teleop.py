@@ -194,6 +194,53 @@ def optional_rotation_from_rpy_deg(values: Sequence[float] | None) -> np.ndarray
     return euler_zyx_to_rotation_matrix(np.deg2rad(rpy_deg))
 
 
+def filter_joint_target(
+    raw_rad: Sequence[float],
+    previous_rad: np.ndarray | None,
+    *,
+    alpha: float,
+    deadband_deg: float,
+) -> np.ndarray:
+    raw = np.array(raw_rad, dtype=float)
+    if previous_rad is None:
+        return raw.copy()
+
+    previous = np.array(previous_rad, dtype=float)
+    alpha = float(np.clip(alpha, 0.0, 1.0))
+    deadband_rad = np.deg2rad(max(0.0, float(deadband_deg)))
+
+    delta = raw - previous
+    delta = (delta + np.pi) % (2.0 * np.pi) - np.pi
+    if float(np.max(np.abs(delta))) < deadband_rad:
+        return previous.copy()
+    return previous + alpha * delta
+
+
+def align_joint_samples(samples_rad: Sequence[Sequence[float]], reference_rad: Sequence[float]) -> np.ndarray:
+    reference = np.array(reference_rad, dtype=float)
+    aligned = []
+    for sample in samples_rad:
+        values = np.array(sample, dtype=float)
+        delta = values - reference
+        values = values - 2.0 * np.pi * np.round(delta / (2.0 * np.pi))
+        aligned.append(values)
+    return np.vstack(aligned)
+
+
+def aggregate_joint_samples(
+    samples_rad: Sequence[Sequence[float]],
+    *,
+    method: str,
+    reference_rad: Sequence[float],
+) -> np.ndarray:
+    aligned = align_joint_samples(samples_rad, reference_rad)
+    if method == "median":
+        return np.median(aligned, axis=0)
+    if method == "mean":
+        return np.mean(aligned, axis=0)
+    raise ValueError(f"unsupported joint window method: {method}")
+
+
 @dataclass
 class TeleopTarget:
     transform: np.ndarray
@@ -283,41 +330,169 @@ class SimulatorJointSink:
             sock.recv(128)
 
 
-class RealArmJointSink:
+class RealArmTrajectoryStreamer:
     def __init__(
         self,
         client: ArmWebSocketClient,
         joint_indices: Sequence[int],
-        command: str,
+        unit: str,
+        dt_ms: int,
+        packet_points: int,
+        max_speed_deg_s: float,
+        max_acc_deg_s2: float,
+        lookahead_s: float,
+        initial_transition_s: float,
+        home_wait_s: float,
+        home_q_deg: Sequence[float],
+        go_home: bool,
         vel: float,
         acc: float,
-        dt_ms: int,
-        unit: str,
     ):
         self.client = client
         self.joint_indices = tuple(joint_indices)
-        self.command = command
+        self.dt_ms = int(dt_ms)
+        self.packet_points = max(1, int(packet_points))
+        self.dt_s = max(0.001, self.dt_ms / 1000.0)
+        self.max_speed_rad_s = np.deg2rad(max(0.0, float(max_speed_deg_s)))
+        self.max_acc_rad_s2 = np.deg2rad(max(0.0, float(max_acc_deg_s2)))
+        self.max_delta_rad = self.max_speed_rad_s * self.dt_s
+        self.lookahead_s = max(self.dt_s, float(lookahead_s))
+        self.initial_transition_s = max(0.0, float(initial_transition_s))
+        self.home_wait_s = max(0.0, float(home_wait_s))
+        self.home_q_rad = np.deg2rad(np.array(home_q_deg, dtype=float))
+        if self.home_q_rad.shape != (7,):
+            raise ValueError("--real-home-q-deg must contain exactly 7 values")
+        self.go_home = bool(go_home)
         self.vel = float(vel)
         self.acc = float(acc)
-        self.dt_ms = int(dt_ms)
         self.unit = unit
+        self.q_cmd_rad: np.ndarray | None = None
+        self.q_vel_rad_s = np.zeros(7, dtype=float)
+        self.is_initialized = False
+
+    async def start(self) -> None:
+        self.q_cmd_rad = self.home_q_rad.copy()
+        self.q_vel_rad_s = np.zeros_like(self.home_q_rad)
+        if self.go_home:
+            print("Sending real arm home movej...")
+            await self._send_movej_with_conflict_recovery(self.q_cmd_rad)
+            if self.home_wait_s > 0.0:
+                print(f"Waiting {self.home_wait_s:.1f}s for home move to settle...")
+                await asyncio.sleep(self.home_wait_s)
 
     async def send(self, joints_rad: Sequence[float]) -> None:
-        q = np.array(joints_rad, dtype=float)[list(self.joint_indices)]
+        target_rad = np.array(joints_rad, dtype=float)[list(self.joint_indices)]
+        if self.q_cmd_rad is None:
+            self.q_cmd_rad = self.home_q_rad.copy()
+
+        if not self.is_initialized:
+            self.is_initialized = True
+            await self._send_initial_transition(target_rad)
+            return
+
+        trajectory = self._make_smooth_packet(target_rad, self.packet_points)
+        if trajectory:
+            await self._send_movejs(trajectory)
+
+    def _format_for_arm(self, q_rad: Sequence[float]) -> list[float]:
+        q = np.array(q_rad, dtype=float)
         if self.unit == "deg":
             q = np.rad2deg(q)
-        target = q.tolist()
+        return q.tolist()
 
-        if self.command == "movejs":
-            await self.client.movejs([target], dt=self.dt_ms)
-        elif self.command == "movej":
+    async def _send_initial_transition(self, target_rad: np.ndarray) -> None:
+        start = self.q_cmd_rad.copy()
+        delta = target_rad - start
+        delta = (delta + np.pi) % (2.0 * np.pi) - np.pi
+        max_abs_delta = float(np.max(np.abs(delta)))
+        speed_steps = int(np.ceil(max_abs_delta / max(self.max_delta_rad, 1e-9)))
+        time_steps = int(np.ceil(self.initial_transition_s * 1000.0 / max(self.dt_ms, 1)))
+        steps = max(1, speed_steps, time_steps)
+
+        all_points = []
+        for idx in range(1, steps + 1):
+            s = idx / steps
+            smooth_s = s * s * (3.0 - 2.0 * s)
+            all_points.append(start + delta * smooth_s)
+        for idx in range(0, len(all_points), self.packet_points):
+            chunk = all_points[idx:idx + self.packet_points]
+            await self._send_movejs(chunk)
+        self.q_cmd_rad = start + delta
+        self.q_vel_rad_s = np.zeros_like(self.q_cmd_rad)
+
+    def _make_smooth_packet(self, target_rad: np.ndarray, count: int) -> list[np.ndarray]:
+        points = []
+        q = self.q_cmd_rad.copy()
+        v = self.q_vel_rad_s.copy()
+        max_dv = self.max_acc_rad_s2 * self.dt_s
+        for _ in range(count):
+            delta = target_rad - q
+            delta = (delta + np.pi) % (2.0 * np.pi) - np.pi
+            if float(np.max(np.abs(delta))) < 1e-6 and float(np.max(np.abs(v))) < 1e-4:
+                break
+            target_near = q + delta
+            v_des = np.clip(delta / self.lookahead_s, -self.max_speed_rad_s, self.max_speed_rad_s)
+            if max_dv > 0.0:
+                dv = np.clip(v_des - v, -max_dv, max_dv)
+                v = v + dv
+            else:
+                v = v_des
+            v = np.clip(v, -self.max_speed_rad_s, self.max_speed_rad_s)
+
+            step = v * self.dt_s
+            q_next = q + step
+            overshoot = np.abs(step) >= np.abs(delta)
+            q = np.where(overshoot, target_near, q_next)
+            v = np.where(overshoot, 0.0, v)
+            points.append(q.copy())
+        if points:
+            self.q_cmd_rad = q.copy()
+            self.q_vel_rad_s = v.copy()
+        return points
+
+    async def _send_movejs(self, trajectory_rad: Sequence[Sequence[float]]) -> None:
+        targets = [self._format_for_arm(q) for q in trajectory_rad]
+        try:
+            await self.client.movejs(targets, dt=self.dt_ms)
+        except Exception as exc:
+            if not self._is_motion_conflict(exc):
+                raise
+            print("Real arm reports an existing motion task; stopping and retrying movejs once.")
+            await self._stop_motion_best_effort()
+            await asyncio.sleep(0.1)
+            await self.client.movejs(targets, dt=self.dt_ms)
+
+    async def _send_movej_with_conflict_recovery(self, q_rad: Sequence[float]) -> None:
+        target = self._format_for_arm(q_rad)
+        try:
             await self.client.movej(target, vel=self.vel, acc=self.acc)
-        else:
-            raise ValueError(f"unsupported real arm command: {self.command}")
+        except Exception as exc:
+            if not self._is_motion_conflict(exc):
+                raise
+            print("Real arm reports an existing motion task before home; stopping and retrying movej once.")
+            await self._stop_motion_best_effort()
+            await asyncio.sleep(0.1)
+            await self.client.movej(target, vel=self.vel, acc=self.acc)
+
+    async def _stop_motion_best_effort(self) -> None:
+        stop = getattr(self.client, "stop_motion", None)
+        if stop is None:
+            return
+        try:
+            await stop()
+        except Exception as exc:
+            print(f"stop_motion failed/unsupported: {exc}")
+
+    @staticmethod
+    def _is_motion_conflict(exc: Exception) -> bool:
+        return int(getattr(exc, "code", -1)) == 2003 or "已有运动任务" in str(exc)
 
 
 def maybe_start_simulator(args) -> subprocess.Popen | None:
-    if not args.start_simulator:
+    should_start = args.start_simulator or (args.mode in ("sim", "both") and not args.no_start_simulator)
+    if not should_start:
+        if args.mode in ("sim", "both"):
+            print("Simulator auto-start disabled. Start lib/joint_angle_simulator.py --listen manually if needed.")
         return None
 
     script = Path(__file__).resolve().parents[1] / "lib" / "joint_angle_simulator.py"
@@ -335,6 +510,7 @@ def maybe_start_simulator(args) -> subprocess.Popen | None:
     ]
     if args.clear_sim_path_on_receive:
         cmd.append("--clear-path-on-receive")
+    print("Starting simulator window:", " ".join(cmd))
     return subprocess.Popen(cmd)
 
 
@@ -359,11 +535,14 @@ async def run_teleop(args) -> None:
         tracker.close()
         raise
     ik_solver = SevenDOFArmIK()
+    hand_to_tool_rotation = optional_rotation_from_rpy_deg(args.hand_to_tool_rpy_deg)
+    if hand_to_tool_rotation is None:
+        hand_to_tool_rotation = HAND_TO_TOOL_ROTATION
     adapter = PoseToIKAdapter(
         cfg,
         parse_offset_mm(args.target_offset_mm, ik_solver.get_shoulder_center()),
         args.arm_collinear_threshold,
-        optional_rotation_from_rpy_deg(args.hand_to_tool_rpy_deg) or HAND_TO_TOOL_ROTATION,
+        hand_to_tool_rotation,
         optional_rotation_from_rpy_deg(args.fixed_target_rpy_deg),
     )
 
@@ -374,20 +553,59 @@ async def run_teleop(args) -> None:
     sim_sink = SimulatorJointSink(args.sim_host, args.sim_port, timeout=args.sim_timeout)
     real_client = None
     real_sink = None
+    estimated_ik_period_s = max(1e-3, cfg.PROCESS_EVERY_N_FRAMES / max(float(cfg.FPS), 1.0))
+    command_period_steps = max(1, int(np.ceil(float(args.command_interval) / estimated_ik_period_s)))
+    estimated_command_period_s = max(
+        command_period_steps * estimated_ik_period_s,
+        int(args.joint_send_every) * estimated_ik_period_s,
+    )
+    real_packet_points = int(args.real_packet_points)
+    if real_packet_points <= 0:
+        real_packet_points = max(
+            1,
+            int(np.ceil(estimated_command_period_s * 1000.0 / max(float(args.real_dt_ms), 1.0))),
+        )
 
     if args.mode in ("real", "both"):
         from src.client import ArmWebSocketClient
 
         real_client = ArmWebSocketClient(args.arm_ws_url, request_timeout=args.request_timeout)
         await real_client.connect()
-        real_sink = RealArmJointSink(
+        real_sink = RealArmTrajectoryStreamer(
             real_client,
             args.real_joint_indices,
-            args.real_command,
+            args.real_unit,
+            args.real_dt_ms,
+            real_packet_points,
+            args.real_max_speed_deg_s,
+            args.real_max_acc_deg_s2,
+            args.real_lookahead_s,
+            args.real_initial_transition_s,
+            args.real_home_wait_s,
+            args.real_home_q_deg,
+            not args.real_skip_home,
             args.real_vel,
             args.real_acc,
-            args.real_dt_ms,
-            args.real_unit,
+        )
+        await real_sink.start()
+        print(
+            "Real arm streamer ready. Waiting for camera warmup before using the first IK frame."
+        )
+        print(
+            f"Real arm command unit={args.real_unit}, dt={args.real_dt_ms}ms, "
+            f"packet_points={real_packet_points}, max_speed={args.real_max_speed_deg_s}deg/s, "
+            f"max_acc={args.real_max_acc_deg_s2}deg/s^2, lookahead={args.real_lookahead_s}s."
+        )
+        print(
+            f"Estimated IK period={estimated_ik_period_s:.3f}s, "
+            f"real trajectory packet covers {real_packet_points * args.real_dt_ms / 1000.0:.3f}s."
+        )
+        print(
+            f"Joint filter alpha={args.joint_filter_alpha}, deadband={args.joint_deadband_deg}deg."
+        )
+        print(
+            f"Joint measurement window size={args.joint_window_size}, "
+            f"method={args.joint_window_method}, send_every={args.joint_send_every}."
         )
 
     frame_counter = 0
@@ -396,6 +614,8 @@ async def run_teleop(args) -> None:
     latest_pose_results = None
     last_send_time = 0.0
     last_status_time = 0.0
+    last_target_log_time = 0.0
+    last_control_status_log_time = 0.0
     latest_target_position_mm = None
     latest_arm_angle = None
     latest_arm_collinear_score = None
@@ -403,6 +623,11 @@ async def run_teleop(args) -> None:
     latest_target_euler_deg = None
     latest_target_rotation = None
     latest_ik_status = "waiting for pose"
+    filtered_joints_rad = None
+    joint_window: list[np.ndarray] = []
+    joint_window_counter = 0
+    camera_warmup_until = time.time() + max(0.0, float(args.camera_warmup_s))
+    first_frame_ready = args.mode == "sim"
 
     try:
         while True:
@@ -423,7 +648,7 @@ async def run_teleop(args) -> None:
 
                 if latest_pose_results:
                     all_visible = calculator.update_landmarks_3d(pose_results.pose_landmarks, depth_frame)
-                    if all_visible and now - last_send_time >= args.command_interval:
+                    if all_visible:
                         try:
                             target = adapter.make_target(calculator)
                             if target is not None:
@@ -433,7 +658,7 @@ async def run_teleop(args) -> None:
                                 latest_arm_angle_forced_zero = target.arm_angle_forced_zero
                                 latest_target_euler_deg = np.rad2deg(target.euler_robot_tool)
                                 latest_target_rotation = target.rotation_robot_tool.copy()
-                                if now - last_status_time >= args.status_interval:
+                                if now - last_target_log_time >= args.status_interval:
                                     p = np.round(latest_target_position_mm, 2)
                                     euler_deg = np.round(latest_target_euler_deg, 2)
                                     print(
@@ -444,8 +669,78 @@ async def run_teleop(args) -> None:
                                     )
                                     print("Target R_robot_tool:")
                                     print(np.array2string(np.round(latest_target_rotation, 3), separator=", "))
-                                joints_rad = ik_solver.solve_ik(target.transform, target.arm_angle)
+                                    last_target_log_time = now
+                                joints_rad_raw = ik_solver.solve_ik(target.transform, target.arm_angle)
+                                joints_array_raw = np.array(joints_rad_raw, dtype=float)
+                                joint_window.append(joints_array_raw)
+                                if len(joint_window) > args.joint_window_size:
+                                    joint_window = joint_window[-args.joint_window_size:]
+
+                                if len(joint_window) < args.joint_window_size:
+                                    latest_ik_status = (
+                                        f"collecting joint window "
+                                        f"{len(joint_window)}/{args.joint_window_size}"
+                                    )
+                                    continue
+
+                                joint_window_counter += 1
+                                send_ready_by_count = joint_window_counter >= args.joint_send_every
+                                send_ready_by_time = (
+                                    last_send_time <= 0.0
+                                    or now - last_send_time >= args.command_interval
+                                )
+                                if not send_ready_by_count or not send_ready_by_time:
+                                    if not send_ready_by_count:
+                                        wait_reason = (
+                                            f"waiting joint send interval "
+                                            f"{joint_window_counter}/{args.joint_send_every}"
+                                        )
+                                    else:
+                                        wait_reason = (
+                                            f"waiting command interval "
+                                            f"{args.command_interval - (now - last_send_time):.2f}s"
+                                        )
+                                    latest_ik_status = (
+                                        wait_reason
+                                    )
+                                    continue
+                                joint_window_counter = 0
+
+                                reference = (
+                                    filtered_joints_rad
+                                    if filtered_joints_rad is not None
+                                    else joint_window[-1]
+                                )
+                                joints_array_raw = aggregate_joint_samples(
+                                    joint_window,
+                                    method=args.joint_window_method,
+                                    reference_rad=reference,
+                                )
+                                joints_array = filter_joint_target(
+                                    joints_array_raw,
+                                    filtered_joints_rad,
+                                    alpha=args.joint_filter_alpha,
+                                    deadband_deg=args.joint_deadband_deg,
+                                )
+                                filtered_joints_rad = joints_array.copy()
+                                sim_sent = False
                                 if args.mode in ("sim", "both"):
+                                    await sim_sink.send(joints_array.tolist())
+                                    sim_sent = True
+
+                                if real_sink is not None and not first_frame_ready:
+                                    if now < camera_warmup_until:
+                                        latest_ik_status = f"camera warmup {camera_warmup_until - now:.1f}s"
+                                        if now - last_control_status_log_time >= args.status_interval:
+                                            print(latest_ik_status)
+                                            last_control_status_log_time = now
+                                        continue
+
+                                    first_frame_ready = True
+                                    latest_ik_status = "camera warmup done; sending first frame"
+                                    print("camera warmup done; sending first IK frame to real arm")
+                                joints_rad = joints_array.tolist()
+                                if args.mode in ("sim", "both") and not sim_sent:
                                     await sim_sink.send(joints_rad)
                                 if real_sink is not None:
                                     await real_sink.send(joints_rad)
@@ -534,25 +829,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("sim", "real", "both"), default="sim")
     parser.add_argument("--pose-scale", type=float, default=AppConfig.POSE_SCALING_FACTOR)
     parser.add_argument("--target-offset-mm", type=float, nargs=3)
-    parser.add_argument("--command-interval", type=float, default=0.10)
+    parser.add_argument("--command-interval", type=float, default=0.12)
     parser.add_argument("--status-interval", type=float, default=1.0)
+    parser.add_argument("--camera-warmup-s", type=float, default=3.0)
+    parser.add_argument("--joint-window-size", type=int, default=8)
+    parser.add_argument("--joint-window-method", choices=("mean", "median"), default="median")
+    parser.add_argument("--joint-send-every", type=int, default=3)
+    parser.add_argument("--joint-filter-alpha", type=float, default=0.08)
+    parser.add_argument("--joint-deadband-deg", type=float, default=2.0)
     parser.add_argument("--arm-collinear-threshold", type=float, default=DEFAULT_ARM_COLLINEAR_THRESHOLD)
     parser.add_argument("--hand-to-tool-rpy-deg", type=float, nargs=3)
     parser.add_argument("--fixed-target-rpy-deg", type=float, nargs=3)
 
     parser.add_argument("--arm-ws-url", default=DEFAULT_ARM_WS_URL)
     parser.add_argument("--request-timeout", type=float, default=10.0)
-    parser.add_argument("--real-command", choices=("movejs", "movej"), default="movejs")
     parser.add_argument("--real-joint-indices", type=parse_joint_indices, default=REAL_ARM_DEFAULT_JOINT_INDICES)
-    parser.add_argument("--real-unit", choices=("rad", "deg"), default="rad")
+    parser.add_argument("--real-unit", choices=("rad", "deg"), default="deg")
     parser.add_argument("--real-vel", type=float, default=5.0)
     parser.add_argument("--real-acc", type=float, default=10.0)
-    parser.add_argument("--real-dt-ms", type=int, default=100)
+    parser.add_argument("--real-dt-ms", type=int, default=20)
+    parser.add_argument("--real-packet-points", type=int, default=0, help="0 means auto-cover the estimated target interval")
+    parser.add_argument("--real-max-speed-deg-s", type=float, default=10.0)
+    parser.add_argument("--real-max-acc-deg-s2", type=float, default=50.0)
+    parser.add_argument("--real-lookahead-s", type=float, default=0.45)
+    parser.add_argument("--real-initial-transition-s", type=float, default=3.0)
+    parser.add_argument("--real-home-wait-s", type=float, default=5.0)
+    parser.add_argument("--real-home-q-deg", type=float, nargs=7, default=[0.0, 0.0, 0.0, -15.0, 0.0, 0.0, 0.0])
+    parser.add_argument("--real-skip-home", action="store_true")
 
     parser.add_argument("--sim-host", default="127.0.0.1")
     parser.add_argument("--sim-port", type=int, default=5005)
     parser.add_argument("--sim-timeout", type=float, default=0.2)
     parser.add_argument("--start-simulator", action="store_true")
+    parser.add_argument("--no-start-simulator", action="store_true")
     parser.add_argument("--sim-startup-delay", type=float, default=1.0)
     parser.add_argument("--clear-sim-path-on-receive", action="store_true")
     return parser
@@ -561,6 +870,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = build_arg_parser().parse_args()
+    args.joint_window_size = max(1, int(args.joint_window_size))
+    args.joint_send_every = max(1, int(args.joint_send_every))
     asyncio.run(run_teleop(args))
 
 
